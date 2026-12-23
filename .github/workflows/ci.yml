@@ -63,3 +63,28 @@ jobs:
       - name: Test installed wheel
         working-directory: /tmp
         run: pytest --pyargs sharedmem -v
+
+  tla:
+    name: TLA+ verification (freshness, TLC, action coverage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tlaplus
+          key: tlaplus-v1.8.0-b6cd3c35
+
+      - name: Run TLA+ freshness, model checking, and action coverage
+        run: python3 tla/check.py --download --summary-md "$GITHUB_STEP_SUMMARY"
+

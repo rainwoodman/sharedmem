@@ -1,0 +1,175 @@
+{
+  "spec_file": "tla/MapReduce.tla",
+  "source_file": "sharedmem/sharedmem.py",
+  "environment_actions": [
+    "ErrorQueueFlush",
+    "WorkerSigKill",
+    "DoneStutter"
+  ],
+  "symbols": {
+    "ProcessGroup.__init__": {
+      "ast_sha256": "26c9bd1a89a1927129f3112c54ba898ed885c17ed2a1ea219efc391f54017a7a",
+      "tla_actions": [
+        "Init"
+      ]
+    },
+    "ProcessGroup.abort": {
+      "ast_sha256": "d6f1a79fcf57c6d5ca053b4332a4d5ee282e3a768b2a45ba8f2b6a9de71a631b",
+      "tla_actions": [
+        "MainCleanupAbort",
+        "ErrorGuardKillAll"
+      ]
+    },
+    "ProcessGroup.post_error": {
+      "ast_sha256": "c06db3be93695e90d0f28f1d2c97ec55587429d2420d742a1238b712a0232ed5",
+      "tla_actions": [
+        "WorkerPostError",
+        "FeederRaise",
+        "NannyJoin"
+      ]
+    },
+    "ProcessGroup._workerMain": {
+      "ast_sha256": "e45c23d0f3789881c400880e49769f7fbd68e888a069309710aacd2643c8b6fa",
+      "tla_actions": [
+        "WorkerPostError",
+        "WorkerFinallyExit"
+      ]
+    },
+    "ProcessGroup.killall": {
+      "ast_sha256": "e291104b732154284eff4de0c6e4ccab691202bbffbc4aff7c0bd25754c63a25",
+      "tla_actions": [
+        "MainCleanupAbort",
+        "MainCleanupKill",
+        "ErrorGuardKillAll"
+      ]
+    },
+    "ProcessGroup._errorGuard": {
+      "ast_sha256": "821c32b200ba2262a439509904e706b668eb58fc2566427ca3e4c3f9d0c0007d",
+      "tla_actions": [
+        "ErrorGuardWatch",
+        "ErrorGuardKillAll"
+      ]
+    },
+    "ProcessGroup._workerNanny": {
+      "ast_sha256": "c06e135c5ca3e729e6c5f2aff7e59182a129802fab6b46829d211c41142e0c9f",
+      "tla_actions": [
+        "NannyJoin"
+      ]
+    },
+    "ProcessGroup._workerGuard": {
+      "ast_sha256": "5db7889c2dc1c5127340e05f51ca724d452d8839dc433a8995c3591230017747",
+      "tla_actions": [
+        "WorkerGuardStep"
+      ]
+    },
+    "ProcessGroup.start": {
+      "ast_sha256": "1a5a6b808fb908a98f4c6b346a572e072ad813f0619808c752272b7e07ab4a22",
+      "tla_actions": [
+        "Init"
+      ]
+    },
+    "ProcessGroup.get_exception": {
+      "ast_sha256": "2baa4f3f0e0bcc7f0bd84321746b7e3752786e08673fc233bbfb3c9d86fb16e2",
+      "tla_actions": [
+        "MainGetException"
+      ]
+    },
+    "ProcessGroup.get": {
+      "ast_sha256": "98e4299dc82e7423b6c61d17d7d1c44ad3b347a52072f5aab2c3b4c2d99f1526",
+      "tla_actions": [
+        "WorkerGet",
+        "MainRecv"
+      ]
+    },
+    "ProcessGroup.put": {
+      "ast_sha256": "637271e23004fade278309a8f17323bcba58334cd1145a5ad1207a824706919e",
+      "tla_actions": [
+        "FeederPutItem",
+        "FeederPutSentinel",
+        "WorkerPutResult"
+      ]
+    },
+    "ProcessGroup.is_alive": {
+      "ast_sha256": "82b94e7026ba63282ad09c3c16116e8159924e01940af8919b856479a3541f5c",
+      "tla_actions": [
+        "WorkerGet",
+        "WorkerPutResult",
+        "MainRecv",
+        "ErrorGuardWatch"
+      ]
+    },
+    "ProcessGroup.is_aborted": {
+      "ast_sha256": "cbfdbec07a5a0ad42daaf07c1828a5865862fae2b92cff626fd289e1217461b8",
+      "tla_actions": [
+        "WorkerGet",
+        "WorkerPutResult",
+        "MainRecv",
+        "MainJoinOk"
+      ]
+    },
+    "ProcessGroup.join": {
+      "ast_sha256": "481832830859b75ae80483a4bd7a41e7e5e0ebfdecc3dc4da44bf6fdb49ea555",
+      "tla_actions": [
+        "MainJoinOk",
+        "MainCleanupJoin"
+      ]
+    },
+    "Ordered.__init__": {
+      "ast_sha256": "7084a2a24fa650e0c848c61eefa8150bb90990a4d65e3710071c176a16de69dd",
+      "tla_actions": [
+        "Init"
+      ]
+    },
+    "Ordered.reset": {
+      "ast_sha256": "6ebda30c895ea09c82a7c81d71301b2c7d198352734262c2f6ee40edda16655c",
+      "tla_actions": [
+        "Init"
+      ]
+    },
+    "Ordered.abort": {
+      "ast_sha256": "aac498e81a9b290e2a549f55fc1517ab4b27a4fbafb949fb214459efdfec31b5",
+      "tla_actions": [
+        "WorkerOrdEnter"
+      ]
+    },
+    "Ordered.__enter__": {
+      "ast_sha256": "f7343dbff43ad1778f4dedd71b20e3b929362e281a6ceca1408115a6daa7b3ed",
+      "tla_actions": [
+        "WorkerOrdEnter"
+      ]
+    },
+    "Ordered.__exit__": {
+      "ast_sha256": "1933d3f9198705a08aa03e6796331fc67105b50a428540f19bc819b96e51e7b3",
+      "tla_actions": [
+        "WorkerOrdExit"
+      ]
+    },
+    "MapReduce._main": {
+      "ast_sha256": "4517c6a5ed1ea22dd78c8e5a2db626446fc27743b2c52570fc15b26e986f957d",
+      "tla_actions": [
+        "WorkerGet",
+        "WorkerWorkOk",
+        "WorkerRaise",
+        "WorkerPutResult"
+      ]
+    },
+    "MapReduce.map": {
+      "ast_sha256": "072d0e414346e87d633cbf5f5da1fba9f2faed29a56047a46609fcca570b91ab",
+      "tla_actions": [
+        "FeederPutItem",
+        "FeederFinishItems",
+        "FeederRaise",
+        "FeederSetN",
+        "FeederPutSentinel",
+        "MainRecv",
+        "MainReduceOk",
+        "MainReduceRaise",
+        "MainGetException",
+        "MainJoinOk",
+        "MainCleanupAbort",
+        "MainCleanupKill",
+        "MainCleanupJoin"
+      ]
+    }
+  }
+}
