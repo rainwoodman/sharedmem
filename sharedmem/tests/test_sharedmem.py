@@ -421,3 +421,156 @@ def test_total_memory():
     mem = sharedmem.total_memory()
     assert isinstance(mem, int) and mem > 0
 
+
+def test_feeder_completion_race():
+    """Regression test for the N.append(j) vs main-receive completion race."""
+    class DelayedFinishSeq:
+        def __init__(self, n):
+            self._n = n
+        def __len__(self):
+            return self._n
+        def __iter__(self):
+            for i in range(self._n):
+                yield i
+            # Delay before StopIteration so workers & main finish all items
+            # before feeder executes N.append(j).
+            time.sleep(0.2)
+
+    for factory in (sharedmem.MapReduce, sharedmem.MapReduceByThread):
+        with factory(np=2) as pool:
+            r = pool.map(lambda x: x * 2, DelayedFinishSeq(4))
+        assert r == [0, 2, 4, 6]
+
+
+def test_thread_worker_exception_bounded_queue():
+    """Regression test: worker exception in ThreadBackend with >64 items must not deadlock."""
+    with sharedmem.MapReduceByThread(np=2) as pool:
+        def work(i):
+            if i == 0:
+                raise ValueError("boom at 0")
+            if i == 1:
+                # Stay in work(1) past the old R.get(timeout=1) window so master
+                # consumes Errors before worker 1 checks it again.
+                time.sleep(1.3)
+            return i
+        try:
+            pool.map(work, range(200))
+        except sharedmem.WorkerException as e:
+            assert isinstance(e.reason, ValueError)
+            return
+    raise AssertionError("Expected WorkerException")
+
+
+def test_reduce_exception_no_deadlock():
+    """Regression test: exception in reduce() must terminate cleanly on both backends."""
+    for factory in (sharedmem.MapReduce, sharedmem.MapReduceByThread):
+        with factory(np=2) as pool:
+            def work(i):
+                return i
+            def reduce(x):
+                raise RuntimeError("reduce failed")
+            try:
+                pool.map(work, range(200), reduce=reduce)
+            except RuntimeError as e:
+                assert "reduce failed" in str(e)
+                continue
+            raise AssertionError(f"Expected RuntimeError for {factory}")
+
+
+def test_ordered_worker_exception_no_deadlock():
+    """Regression test: worker failing before Ordered must not deadlock waiters."""
+    for factory in (sharedmem.MapReduce, sharedmem.MapReduceByThread):
+        with factory(np=2) as pool:
+            def work(i):
+                if i == 0:
+                    time.sleep(0.05)
+                    raise ValueError("failed before ordered")
+                with pool.ordered:
+                    return i
+            try:
+                pool.map(work, range(4))
+            except sharedmem.WorkerException as e:
+                assert isinstance(e.reason, ValueError)
+                continue
+            raise AssertionError(f"Expected WorkerException for {factory}")
+
+
+def test_feeder_exception_no_deadlock():
+    """Regression test: exception while iterating sequence must not deadlock."""
+    class FailingSeq:
+        def __len__(self):
+            return 10
+        def __iter__(self):
+            yield 0
+            yield 1
+            raise RuntimeError("iterator failed")
+
+    for factory in (sharedmem.MapReduce, sharedmem.MapReduceByThread):
+        with factory(np=2) as pool:
+            try:
+                pool.map(lambda x: x, FailingSeq())
+            except sharedmem.WorkerException as e:
+                assert isinstance(e.reason, RuntimeError)
+                continue
+            raise AssertionError(f"Expected WorkerException for {factory}")
+
+
+def test_ordered_reuse_after_sigkill():
+    """Regression test: pool.ordered remains usable after a SIGKILL in an earlier map()."""
+    import os
+    import signal
+
+    with sharedmem.MapReduce(np=2) as pool:
+        def kill_work(i):
+            if i == 0:
+                os.kill(os.getpid(), signal.SIGKILL)
+            with pool.ordered:
+                return i
+
+        try:
+            pool.map(kill_work, range(4))
+            raise AssertionError("Expected WorkerException after SIGKILL")
+        except sharedmem.WorkerException:
+            pass
+
+        out = sharedmem.empty(4, dtype='i8')
+        def ok_work(i):
+            with pool.ordered:
+                out[i] = i * 3
+            return i
+        r = pool.map(ok_work, range(4))
+        assert r == [0, 1, 2, 3]
+        assert list(out) == [0, 3, 6, 9]
+
+
+def test_killall_nanny_reap_race():
+    """Regression test: concurrent killall() SIGTRAP and _workerNanny join() must not race or poison flags."""
+    import os
+    import signal
+
+    for _ in range(10):
+        with sharedmem.MapReduce(np=4) as pool:
+            def work(i):
+                return i
+            def reduce(x):
+                raise RuntimeError("reduce boom")
+            try:
+                pool.map(work, range(100), reduce=reduce)
+                raise AssertionError("Expected RuntimeError")
+            except RuntimeError:
+                pass
+
+        with sharedmem.MapReduce(np=4) as pool:
+            def kill_work(i):
+                if i == 0:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                with pool.ordered:
+                    return i
+            try:
+                pool.map(kill_work, range(8))
+                raise AssertionError("Expected WorkerException")
+            except sharedmem.WorkerException:
+                pass
+
+
+

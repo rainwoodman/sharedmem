@@ -140,6 +140,7 @@ import threading
 import heapq
 import os
 import signal
+import time
 
 try:
     import cPickle as pickle
@@ -272,22 +273,57 @@ class StopProcessGroup(Exception):
     def __init__(self):
         Exception.__init__(self, "StopProcessGroup")
 
+class _SharedFlag(object):
+    """Lock-free cross-process boolean flag backed by shared memory.
+
+    Unlike multiprocessing.Event, reading or setting a RawValue never acquires
+    a POSIX lock, so SIGKILL/SIGTRAP terminating a worker mid-call cannot
+    poison the flag for the parent process or sibling workers.
+    """
+    def __init__(self):
+        self._val = _mp.RawValue('b', 0)
+
+    def set(self):
+        self._val.value = 1
+
+    def clear(self):
+        self._val.value = 0
+
+    def is_set(self):
+        return bool(self._val.value)
+
 class ProcessGroup(object):
     """ Monitoring a group of worker processes """
-    def __init__(self, backend, main, np, args=()):
+    def __init__(self, backend, main, np, args=(), on_abort=None):
+        self.backend = backend
         self.Errors = backend.QueueFactory(1)
         self._tls = backend.StorageFactory()
         self.main = main
         self.args = args
+        self._on_abort = on_abort
+        self._kill_lock = threading.Lock()
         self.workerguard = threading.Thread(target=self._workerGuard)
         self.errorguard = threading.Thread(target=self._errorGuard)
-        # _allDead has to be from backend because the workers will check
-        # this variable via is_alive()
-        self._allDead = backend.EventFactory()
-        # each dead child releases one sempahore
-        # when all children are dead, will set _allDead event.
+        # _allDead is waited on only by parent threads; _allDead_flag and
+        # _aborted are lock-free shared-memory flags in ProcessBackend so
+        # SIGKILL/SIGTRAP can never poison a POSIX Event lock.
+        self._allDead = threading.Event()
+        if backend is ProcessBackend:
+            self._allDead_flag = _SharedFlag()
+            self._aborted = _SharedFlag()
+            # Per-rank lock-free exit flags serialize normal process teardown
+            # (rank 0, 1, ...) without POSIX semaphores or busy-spinning.
+            self._exit_turn = _mp.RawArray('b', np)
+            if np > 0:
+                self._exit_turn[0] = 1
+        else:
+            self._allDead_flag = self._allDead
+            self._aborted = backend.EventFactory()
+            self._exit_turn = None
+        # each dead child releases one semaphore
+        # when all children are dead, _workerGuard sets _allDead event.
         self.semaphore = threading.Semaphore(0)
-        self.JoinedProcesses = _mp.RawValue('l')
+        self._reaped = [False] * np
         # workers
         self.P = [
             backend.WorkerFactory(target=self._workerMain,
@@ -302,6 +338,32 @@ class ProcessGroup(object):
             ]
         return
 
+    def abort(self):
+        self._aborted.set()
+        if self._exit_turn is not None:
+            for r in range(len(self._exit_turn)):
+                self._exit_turn[r] = 1
+        # Only invoke on_abort (e.g. Ordered.abort) in ThreadBackend where locks
+        # cannot be poisoned by SIGKILL/SIGTRAP; ProcessBackend uses SIGTRAP.
+        if self._on_abort is not None and self.backend is ThreadBackend:
+            self._on_abort()
+
+    def post_error(self, e, tb):
+        try:
+            # Put in the string version of the exception,
+            # Some of the Exception types in extension types are probably
+            # not picklable (thus can't be sent via a queue),
+            # However, we don't use the extra information in customized
+            # Exception types anyways.
+            try:
+                pickle.dumps(e)
+            except Exception:
+                e = str(e)
+            self.Errors.put((e, tb), timeout=0)
+        except queue.Full:
+            pass
+        self.abort()
+
     def _workerMain(self, rank):
         self._tls.rank = rank
         try:
@@ -311,81 +373,82 @@ class ProcessGroup(object):
         except StopProcessGroup as e:
             pass
         except BaseException as e:
-            try:
-                # Put in the string version of the exception,
-                # Some of the Exception types in extension types are probably
-                # not picklable (thus can't be sent via a queue), 
-                # However, we don't use the extra information in customized
-                # Exception types anyways.
-                try:
-                    pickle.dumps(e)
-                except Exception as ee:
-                    e = str(e)
-
-                tb = traceback.format_exc()
-                self.Errors.put((e, tb), timeout=0)
-            except queue.Full:
-                pass
+            self.post_error(e, traceback.format_exc())
         finally:
-            # making all workers exit one after another
+            # making all workers exit one after another on ProcessBackend:
             # on some Linuxes if many workers (56+) access
             # mmap randomly the termination of the workers
             # run into a deadlock.
-            while self.JoinedProcesses.value < rank:
-                continue
-            pass
+            if self._exit_turn is not None:
+                while not self._aborted.is_set() and not self._exit_turn[rank]:
+                    time.sleep(0.001)
 
     def killall(self):
-        for p in self.P:
-            if not p.is_alive(): continue
+        self.abort()
+        for rank, p in enumerate(self.P):
             try:
                 if isinstance(p, threading.Thread):
-                    # will die on next self.get() / self.put()
-                    p.join()
-                elif p.pid is not None:
-                    os.kill(p.pid, signal.SIGTRAP)
+                    if p.is_alive():
+                        # will die on next self.get() / self.put() / Ordered.__enter__
+                        p.join()
+                else:
+                    # Do NOT call p.is_alive() concurrently with _workerNanny's
+                    # process.join(): CPython's Popen.poll()/wait() is not
+                    # thread-safe and can leave process.exitcode == None.
+                    with self._kill_lock:
+                        if self._reaped[rank] or p.pid is None:
+                            continue
+                        os.kill(p.pid, signal.SIGTRAP)
+            except ProcessLookupError:
+                continue
             except Exception as e:
                 print(e)
                 continue
 
     def _errorGuard(self):
         # this guard will kill every child if
-        # an error is observed. We watch for this every 0.5 seconds
+        # an abort is observed. We watch for this every 0.1 seconds
         # (errors do not happen very often)
         # if _allDead is set or killall is emitted, this will end immediately.
         while self.is_alive():
-            if not self.Errors.empty():
+            if self._aborted.is_set():
                 self.killall()
                 break
-            # for python 2.6.x wait returns None XXX
-            self._allDead.wait(timeout=0.5)
+            self._allDead.wait(timeout=0.1)
 
     def _workerNanny(self, rank, process):
-        process.join()
-        if isinstance(process, threading.Thread):
-            pass
-        else:
-            if process.exitcode < 0 and process.exitcode != -signal.SIGTRAP:
-                e = Exception("worker process %d killed by signal %d" % (rank, -
-                    process.exitcode))
-                try:
-                    self.Errors.put((e, ""), timeout=0)
-                except queue.Full:
-                    pass
-        self.semaphore.release() 
+        try:
+            process.join()
+            with self._kill_lock:
+                self._reaped[rank] = True
+            if not isinstance(process, threading.Thread):
+                exitcode = process.exitcode
+                if exitcode is not None and exitcode < 0 and exitcode != -signal.SIGTRAP:
+                    e = Exception("worker process %d killed by signal %d" % (rank, -
+                        exitcode))
+                    self.post_error(e, "")
+        finally:
+            if self._exit_turn is not None and rank + 1 < len(self._exit_turn):
+                self._exit_turn[rank + 1] = 1
+            self.semaphore.release()
 
     def _workerGuard(self):
         # this guard will wait till all children are dead.
         for x in self.N:
             self.semaphore.acquire()
-            self.JoinedProcesses.value = self.JoinedProcesses.value + 1
 
-        # we then notify the _allDead event
+        # we then notify the _allDead flag and parent event
+        self._allDead_flag.set()
         self._allDead.set()
 
     def start(self):
-        self.JoinedProcesses.value = 0
         self._allDead.clear()
+        self._allDead_flag.clear()
+        self._aborted.clear()
+        self._reaped = [False] * len(self.P)
+        if self._exit_turn is not None:
+            for r in range(len(self._exit_turn)):
+                self._exit_turn[r] = 1 if r == 0 else 0
 
         # collect the garbages before forking so that the left-over
         # junk won't throw out assertion errors due to
@@ -411,8 +474,8 @@ class ProcessGroup(object):
         self.workerguard.start()
 
     def get_exception(self):
-        # give it a bit of slack in case the error is not yet posted.
-        # XXX: why does this happen?
+        # In ProcessBackend, multiprocessing.Queue.put() flushes via a
+        # background feeder thread, so give the pipe a bit of slack.
         exp = self.Errors.get(timeout=1)
         return WorkerException(*exp)
 
@@ -425,82 +488,96 @@ class ProcessGroup(object):
             The master process shall read the error from the process group.
 
         """
-        while self.Errors.empty():
+        while not self._aborted.is_set():
             try:
-                return Q.get(timeout=1)
+                return Q.get(timeout=0.1)
             except queue.Empty:
+                if self._aborted.is_set():
+                    raise StopProcessGroup
                 # check if the process group is dead
                 if not self.is_alive():
-                    # todo : can be graceful, in which
-                    # case the last item shall have been
-                    # flushed to Q.
+                    # graceful shutdown: drain any last item already flushed to Q.
                     try:
                         return Q.get(timeout=0)
                     except queue.Empty:
                         raise StopProcessGroup
                 else:
                     continue
-        else:
-            raise StopProcessGroup
+        raise StopProcessGroup
 
     def put(self, Q, item):
-        while self.Errors.empty():
+        while not self._aborted.is_set():
             try:
-                Q.put(item, timeout=1)
+                Q.put(item, timeout=0.1)
                 return
             except queue.Full:
-                if not self.is_alive():
+                if self._aborted.is_set() or not self.is_alive():
                     raise StopProcessGroup
                 else:
                     continue
-        else:
-            raise StopProcessGroup
+        raise StopProcessGroup
 
     def is_alive(self):
-        return not self._allDead.is_set()
+        return not self._allDead_flag.is_set()
 
-    def join(self):
+    def is_aborted(self):
+        return self._aborted.is_set()
+
+    def join(self, raise_on_error=True):
         self._allDead.wait()
         for x in self.N:
             x.join()
 
         self.errorguard.join()
         self.workerguard.join()
-        if not self.Errors.empty():
-            raise WorkerException(*self.Errors.get())
+        if raise_on_error and self._aborted.is_set():
+            raise self.get_exception()
 
 class Ordered(object):
     def __init__(self, backend):
-      #  self.counter = lambda : None
-        #multiprocessing.RawValue('l')
-        self.event = backend.EventFactory()
+        self.backend = backend
+        self.cond = backend.ConditionFactory()
         self.counter = _mp.RawValue('l')
         self.tls = backend.StorageFactory()
+        self._aborted = None
 
-    def reset(self):
+    def reset(self, aborted=None):
+        # Recreate Condition before forking so a previous SIGKILL/SIGTRAP
+        # cannot leave a poisoned POSIX lock across MapReduce.map() calls.
+        self.cond = self.backend.ConditionFactory()
         self.counter.value = 0
-        self.event.set()
+        self._aborted = aborted
+
+    def abort(self):
+        with self.cond:
+            self.cond.notify_all()
 
     def move(self, iter):
         self.tls.iter = iter
 
     def __enter__(self):
-        while self.counter.value != self.tls.iter:
-            self.event.wait() 
-        self.event.clear()
+        with self.cond:
+            while self.counter.value != self.tls.iter:
+                if self._aborted is not None and self._aborted.is_set():
+                    raise StopProcessGroup
+                self.cond.wait(timeout=0.1)
+            if self._aborted is not None and self._aborted.is_set():
+                raise StopProcessGroup
         return self
 
     def __exit__(self, *args):
-        # increase counter before releasing the value
+        # increase counter before notifying waiters
         # so that the others waiting will see the new counter
-        self.counter.value = self.counter.value + 1
-        self.event.set()
+        with self.cond:
+            self.counter.value = self.counter.value + 1
+            self.cond.notify_all()
 
 
 class ThreadBackend:
       QueueFactory = staticmethod(queue.Queue)
       EventFactory = staticmethod(threading.Event)
       LockFactory = staticmethod(threading.Lock)
+      ConditionFactory = staticmethod(threading.Condition)
       StorageFactory = staticmethod(threading.local)
       @staticmethod
       def WorkerFactory(*args, **kwargs):
@@ -512,6 +589,7 @@ class ProcessBackend:
       QueueFactory = staticmethod(_mp.Queue)
       EventFactory = staticmethod(_mp.Event)
       LockFactory = staticmethod(_mp.Lock)
+      ConditionFactory = staticmethod(_mp.Condition)
 
       @staticmethod
       def WorkerFactory(*args, **kwargs):
@@ -744,18 +822,18 @@ class MapReduce(object):
 
         Q = self.backend.QueueFactory(64)
         R = self.backend.QueueFactory(64)
-        self.ordered.reset()
 
         pg = ProcessGroup(main=self._main, np=np,
                 backend=self.backend,
-                args=(Q, R, sequence, realfunc))
+                args=(Q, R, sequence, realfunc),
+                on_abort=self.ordered.abort)
+        self.ordered.reset(aborted=pg._aborted)
 
         pg.start()
 
         L = []
         N = []
         def feeder(pg, Q, N):
-            #   will fail silently if any error occurs.
             j = 0
             try:
                 for i, work in enumerate(sequence):
@@ -769,6 +847,9 @@ class MapReduce(object):
                 for i in range(np):
                     pg.put(Q, None)
             except StopProcessGroup:
+                return
+            except BaseException as e:
+                pg.post_error(e, traceback.format_exc())
                 return
             finally:
                 pass
@@ -785,7 +866,11 @@ class MapReduce(object):
                 except queue.Empty:
                     continue
                 except StopProcessGroup:
-                    raise pg.get_exception()
+                    if pg.is_aborted():
+                        raise pg.get_exception()
+                    # Clean shutdown: all workers exited after receiving None
+                    # sentinels and R has been drained.
+                    break
                 capsule = capsule[0], realreduce(capsule[1])
                 heapq.heappush(L, capsule)
                 count = count + 1
@@ -808,7 +893,7 @@ class MapReduce(object):
                 Q.cancel_join_thread()
                 R.cancel_join_thread()
             pg.killall()
-            pg.join()
+            pg.join(raise_on_error=False)
             feeder.join()
             raise
 
