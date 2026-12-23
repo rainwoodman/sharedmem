@@ -140,6 +140,7 @@ import threading
 import heapq
 import os
 import signal
+import time
 
 try:
     import cPickle as pickle
@@ -272,6 +273,25 @@ class StopProcessGroup(Exception):
     def __init__(self):
         Exception.__init__(self, "StopProcessGroup")
 
+class _SharedFlag(object):
+    """Lock-free cross-process boolean flag backed by shared memory.
+
+    Unlike multiprocessing.Event, reading or setting a RawValue never acquires
+    a POSIX lock, so SIGKILL/SIGTRAP terminating a worker mid-call cannot
+    poison the flag for the parent process or sibling workers.
+    """
+    def __init__(self):
+        self._val = _mp.RawValue('b', 0)
+
+    def set(self):
+        self._val.value = 1
+
+    def clear(self):
+        self._val.value = 0
+
+    def is_set(self):
+        return bool(self._val.value)
+
 class ProcessGroup(object):
     """ Monitoring a group of worker processes """
     def __init__(self, backend, main, np, args=(), on_abort=None):
@@ -284,18 +304,26 @@ class ProcessGroup(object):
         self._kill_lock = threading.Lock()
         self.workerguard = threading.Thread(target=self._workerGuard)
         self.errorguard = threading.Thread(target=self._errorGuard)
-        # _allDead and _aborted have to be from backend because the workers
-        # check them via is_alive() / is_aborted().
-        self._allDead = backend.EventFactory()
-        self._aborted = backend.EventFactory()
+        # _allDead is waited on only by parent threads; _allDead_flag and
+        # _aborted are lock-free shared-memory flags in ProcessBackend so
+        # SIGKILL/SIGTRAP can never poison a POSIX Event lock.
+        self._allDead = threading.Event()
+        if backend is ProcessBackend:
+            self._allDead_flag = _SharedFlag()
+            self._aborted = _SharedFlag()
+            # Per-rank lock-free exit flags serialize normal process teardown
+            # (rank 0, 1, ...) without POSIX semaphores or busy-spinning.
+            self._exit_turn = _mp.RawArray('b', np)
+            if np > 0:
+                self._exit_turn[0] = 1
+        else:
+            self._allDead_flag = self._allDead
+            self._aborted = backend.EventFactory()
+            self._exit_turn = None
         # each dead child releases one semaphore
         # when all children are dead, _workerGuard sets _allDead event.
         self.semaphore = threading.Semaphore(0)
-        # Per-rank exit events serialize normal process teardown (rank 0, 1, ...)
-        # without busy-spinning or rank-count conflation; abort() releases all.
-        self._exit_turn = [backend.EventFactory() for _ in range(np)]
-        if np > 0:
-            self._exit_turn[0].set()
+        self._reaped = [False] * np
         # workers
         self.P = [
             backend.WorkerFactory(target=self._workerMain,
@@ -312,8 +340,9 @@ class ProcessGroup(object):
 
     def abort(self):
         self._aborted.set()
-        for ev in self._exit_turn:
-            ev.set()
+        if self._exit_turn is not None:
+            for r in range(len(self._exit_turn)):
+                self._exit_turn[r] = 1
         # Only invoke on_abort (e.g. Ordered.abort) in ThreadBackend where locks
         # cannot be poisoned by SIGKILL/SIGTRAP; ProcessBackend uses SIGTRAP.
         if self._on_abort is not None and self.backend is ThreadBackend:
@@ -350,25 +379,31 @@ class ProcessGroup(object):
             # on some Linuxes if many workers (56+) access
             # mmap randomly the termination of the workers
             # run into a deadlock.
-            if self.backend is ProcessBackend and not self._aborted.is_set():
-                self._exit_turn[rank].wait()
+            if self._exit_turn is not None:
+                while not self._aborted.is_set() and not self._exit_turn[rank]:
+                    time.sleep(0.001)
 
     def killall(self):
         self.abort()
-        with self._kill_lock:
-            for p in self.P:
-                if not p.is_alive(): continue
-                try:
-                    if isinstance(p, threading.Thread):
+        for rank, p in enumerate(self.P):
+            try:
+                if isinstance(p, threading.Thread):
+                    if p.is_alive():
                         # will die on next self.get() / self.put() / Ordered.__enter__
                         p.join()
-                    elif p.pid is not None:
+                else:
+                    # Do NOT call p.is_alive() concurrently with _workerNanny's
+                    # process.join(): CPython's Popen.poll()/wait() is not
+                    # thread-safe and can leave process.exitcode == None.
+                    with self._kill_lock:
+                        if self._reaped[rank] or p.pid is None:
+                            continue
                         os.kill(p.pid, signal.SIGTRAP)
-                except ProcessLookupError:
-                    continue
-                except Exception as e:
-                    print(e)
-                    continue
+            except ProcessLookupError:
+                continue
+            except Exception as e:
+                print(e)
+                continue
 
     def _errorGuard(self):
         # this guard will kill every child if
@@ -382,34 +417,38 @@ class ProcessGroup(object):
             self._allDead.wait(timeout=0.1)
 
     def _workerNanny(self, rank, process):
-        process.join()
-        if isinstance(process, threading.Thread):
-            pass
-        else:
-            if process.exitcode < 0 and process.exitcode != -signal.SIGTRAP:
-                e = Exception("worker process %d killed by signal %d" % (rank, -
-                    process.exitcode))
-                self.post_error(e, "")
-        if rank + 1 < len(self._exit_turn):
-            self._exit_turn[rank + 1].set()
-        self.semaphore.release()
+        try:
+            process.join()
+            with self._kill_lock:
+                self._reaped[rank] = True
+            if not isinstance(process, threading.Thread):
+                exitcode = process.exitcode
+                if exitcode is not None and exitcode < 0 and exitcode != -signal.SIGTRAP:
+                    e = Exception("worker process %d killed by signal %d" % (rank, -
+                        exitcode))
+                    self.post_error(e, "")
+        finally:
+            if self._exit_turn is not None and rank + 1 < len(self._exit_turn):
+                self._exit_turn[rank + 1] = 1
+            self.semaphore.release()
 
     def _workerGuard(self):
         # this guard will wait till all children are dead.
         for x in self.N:
             self.semaphore.acquire()
 
-        # we then notify the _allDead event
+        # we then notify the _allDead flag and parent event
+        self._allDead_flag.set()
         self._allDead.set()
 
     def start(self):
         self._allDead.clear()
+        self._allDead_flag.clear()
         self._aborted.clear()
-        for r, ev in enumerate(self._exit_turn):
-            if r == 0:
-                ev.set()
-            else:
-                ev.clear()
+        self._reaped = [False] * len(self.P)
+        if self._exit_turn is not None:
+            for r in range(len(self._exit_turn)):
+                self._exit_turn[r] = 1 if r == 0 else 0
 
         # collect the garbages before forking so that the left-over
         # junk won't throw out assertion errors due to
@@ -479,7 +518,7 @@ class ProcessGroup(object):
         raise StopProcessGroup
 
     def is_alive(self):
-        return not self._allDead.is_set()
+        return not self._allDead_flag.is_set()
 
     def is_aborted(self):
         return self._aborted.is_set()

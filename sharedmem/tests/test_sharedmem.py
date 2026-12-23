@@ -543,3 +543,34 @@ def test_ordered_reuse_after_sigkill():
         assert list(out) == [0, 3, 6, 9]
 
 
+def test_killall_nanny_reap_race():
+    """Regression test: concurrent killall() SIGTRAP and _workerNanny join() must not race or poison flags."""
+    import os
+    import signal
+
+    for _ in range(10):
+        with sharedmem.MapReduce(np=4) as pool:
+            def work(i):
+                return i
+            def reduce(x):
+                raise RuntimeError("reduce boom")
+            try:
+                pool.map(work, range(100), reduce=reduce)
+                raise AssertionError("Expected RuntimeError")
+            except RuntimeError:
+                pass
+
+        with sharedmem.MapReduce(np=4) as pool:
+            def kill_work(i):
+                if i == 0:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                with pool.ordered:
+                    return i
+            try:
+                pool.map(kill_work, range(8))
+                raise AssertionError("Expected WorkerException")
+            except sharedmem.WorkerException:
+                pass
+
+
+
